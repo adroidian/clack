@@ -2,9 +2,11 @@
 
 No shell children, prompts, automatic retries, plaintext sends or logging.
 """
+import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -26,6 +28,23 @@ DEFAULT_RELAY = "https://relay.tryclack.com"
 
 class ClackError(Exception):
     """Only static, non-secret messages may be exposed to tool callers."""
+
+
+class RelayRejected(ClackError):
+    def __init__(self, status, send_rejection=False):
+        self.status = status
+        self.send_rejection = send_rejection
+        super().__init__("Relay rejected request (HTTP %d)" % status)
+
+
+def rsa_public_key(value):
+    try:
+        n, exponent = (int(value[k], 16) for k in ("n", "e"))
+        if n.bit_length() != 2048 or n % 2 != 1 or exponent != 65537:
+            raise ValueError()
+        return {"n": format(n, "x"), "e": format(exponent, "x")}
+    except (ValueError, KeyError, TypeError):
+        raise ClackError("Invalid RSA-2048 relay public key") from None
 
 
 def origin(value):
@@ -64,14 +83,61 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, relay, identity=None, seed=None):
+    def __init__(self, relay, identity=None, seed=None, store=None, relay_pubkey=None):
         self.relay = origin(relay)
         self.identity = identity or {}
         self.seed = seed
+        self.store = store
+        self.relay_pubkey = relay_pubkey
         # Avoid ambient proxy interception, including for loopback demos.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
+    def verify_relay(self):
+        # Fresh challenge on EVERY request, before constructing sensitive headers/body.
+        if self.store is None:
+            raise ClackError("Relay pin storage required")
+        saved = self.store.read("relay-pin.json")
+        pin = json.loads(saved) if saved else None
+        configured = self.relay_pubkey
+        if isinstance(configured, str):
+            try:
+                configured = json.loads(configured)
+            except ValueError:
+                raise ClackError("relay_pubkey must be a JSON RSA public key") from None
+        expected = rsa_public_key(configured) if configured else None
+        if pin:
+            if pin.get("relay_url") != self.relay:
+                raise ClackError("Relay pin origin mismatch")
+            pinned = rsa_public_key(pin["public_key"])
+            if expected and expected != pinned:
+                raise ClackError("Configured relay key differs from durable pin")
+            expected = pinned
+        if not expected:
+            raise ClackError("Provision independently verified relay_pubkey before first contact")
+        nonce = secrets.token_hex(32)
+        proof = self._request("/v1/identity?nonce=" + nonce, authenticated=False)
+        try:
+            pub = rsa_public_key(proof.get("public_key"))
+            if pub != expected or proof.get("nonce") != nonce or proof.get("algorithm") != "rsassa-pkcs1-v1_5-sha256":
+                raise ValueError()
+            sig = base64.b64decode(proof["signature"], validate=True)
+            n, exponent = int(pub["n"], 16), int(pub["e"], 16)
+            if len(sig) != 256 or int.from_bytes(sig, "big") >= n:
+                raise ValueError()
+            digest = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(bytes.fromhex(nonce)).digest()
+            expected_em = b"\x00\x01" + b"\xff" * (256 - len(digest) - 3) + b"\x00" + digest
+            if pow(int.from_bytes(sig, "big"), exponent, n).to_bytes(256, "big") != expected_em:
+                raise ValueError()
+        except (ValueError, KeyError, TypeError):
+            raise ClackError("Relay identity challenge/pin verification failed; no credentials sent") from None
+        if not pin:
+            self.store.write("relay-pin.json", json.dumps({"relay_url": self.relay, "public_key": pub}).encode())
+
     def request(self, path, body=None, authenticated=True):
+        self.verify_relay()
+        return self._request(path, body, authenticated)
+
+    def _request(self, path, body=None, authenticated=True):
         if not path.startswith("/v1/") and not path.startswith("/i/"):
             raise ClackError("Unsupported endpoint")
         raw = None if body is None else json.dumps(body, separators=(",", ":")).encode()
@@ -98,8 +164,9 @@ class Client:
             return result
         except urllib.error.HTTPError as exc:
             # Do not echo server errors or URLs: either could contain secrets.
-            raise ClackError("Relay rejected request (HTTP %d); reconcile state before retrying writes" % exc.code) from None
-        except (OSError, ValueError) as exc:
+            exc.close()
+            raise RelayRejected(exc.code, send_rejection=(path == "/v1/send")) from None
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise ClackError("Transport/response failure (%s); write outcome may be unknown; do not retry blindly" % type(exc).__name__) from None
 
 

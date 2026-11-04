@@ -2531,16 +2531,20 @@ def ip_rate_ok(ip):
         return True
 
 
-def fetch_pending(recipient, now):
+def fetch_pending(recipient, now, limit=None, after=None):
     with db_lock:
-        rows = conn.execute(
-            """SELECT id, sender, topic, text, in_reply_to, created_at, expires_at,
-                      collected_at, fetch_count, enc_v
-               FROM messages
-               WHERE recipient=? AND acked_at IS NULL AND expires_at > ?
-               ORDER BY created_at""",
-            (recipient, now),
-        ).fetchall()
+        query = """SELECT id, sender, topic, text, in_reply_to, created_at, expires_at,
+                      collected_at, fetch_count, enc_v FROM messages
+                   WHERE recipient=? AND acked_at IS NULL AND expires_at > ?"""
+        params = [recipient, now]
+        if after is not None:
+            query += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+            params.extend([after[0], after[0], after[1]])
+        query += " ORDER BY created_at, id" if limit is not None else " ORDER BY created_at"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = conn.execute(query, params).fetchall()
     return [
         {
             "id": r[0],
@@ -3668,10 +3672,28 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 timeout = 25.0
             timeout = max(0.0, min(timeout, 120.0))
+            limit, after = None, None
+            try:
+                if "limit" in qs:
+                    limit = int(qs["limit"][0])
+                    if not 1 <= limit <= 20:
+                        raise ValueError()
+                if "after" in qs:
+                    if limit is None:
+                        raise ValueError()
+                    after = json.loads(qs["after"][0])
+                    if (not isinstance(after, list) or len(after) != 2
+                            or type(after[0]) not in (int, float)
+                            or not math.isfinite(after[0]) or not isinstance(after[1], str)
+                            or len(after[1]) > 128):
+                        raise ValueError()
+            except (ValueError, TypeError, OverflowError):
+                self._json(400, {"error": "invalid_poll_pagination"})
+                return
             deadline = time.time() + timeout
             msgs = []
             while True:
-                msgs = fetch_pending(peer, time.time())
+                msgs = fetch_pending(peer, time.time(), limit=limit, after=after)
                 if msgs or time.time() >= deadline:
                     break
                 time.sleep(0.5)
@@ -3697,7 +3719,11 @@ class Handler(BaseHTTPRequestHandler):
                          for m in msgs],
                     )
                     conn.commit()
-            self._json(200, {"messages": msgs})
+            payload = {"messages": msgs}
+            if limit is not None:
+                payload.update(pagination="created_at_id_v1", next_cursor=(
+                    [msgs[-1]["sent_at"], msgs[-1]["id"]] if msgs else after))
+            self._json(200, payload)
             # v0.2.10 telemetry: last poll activity per peer (NULL = never).
             with db_lock:
                 conn.execute(

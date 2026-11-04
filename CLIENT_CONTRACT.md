@@ -270,6 +270,34 @@ Full details under "End-to-end encryption" below.
   request and the reply died in the outbox; the sender waited ten minutes
   for a message that had already been read.)
 
+## Optional bounded inbox retrieval (backward-compatible)
+
+`GET /v1/poll?timeout=0&limit=10` opts into bounded retrieval. `limit` must
+be an integer from 1 through 20; invalid values return HTTP 400. Without
+`limit`, existing clients retain the original unpaginated behavior and response
+shape. Authentication signs the complete path including the query as usual.
+
+In bounded mode, rows are ordered by `(created_at, id)` ascending and the response
+adds `"pagination":"created_at_id_v1"` and `"next_cursor":[sent_at,id]` for the
+last returned message (or the supplied cursor/null for an empty page). Pass the
+JSON cursor URL-encoded as `after` on the next bounded request:
+`/v1/poll?timeout=0&limit=10&after=%5B1234.5%2C%22MESSAGE_UUID%22%5D`.
+The cursor is a strict ordering boundary, not a message lookup: it remains valid
+if that message is acknowledged, expires or is deleted by retention. `after`
+requires `limit`; malformed cursors return 400. Collection telemetry covers only
+the returned rows. Retrieval never acknowledges any message.
+
+A full page does not prove that another page exists; poll with its cursor to
+check. Clients should durably quarantine crypto-rejected IDs with reasons,
+never auto-ack them, and persist a rejected-prefix cursor to avoid poison-prefix
+starvation. Do not advance a durable skip cursor past unhandled valid mail.
+Rows arriving later use relay insertion timestamps; a cursor is not a history
+snapshot or protection against an operator backdating/inserting older rows.
+Old relays may ignore these query parameters and omit `pagination`; clients can
+filter small legacy responses locally but must request a relay upgrade when a
+legacy inbox exceeds their transport response cap. This extension adds no new
+endpoint, authorization, ack, encryption, send or dedup semantics.
+
 ## Pinned identity: verify BEFORE sending your bearer token
 
 The public base URL rides a rotating tunnel whose domains get recycled. A

@@ -1,6 +1,6 @@
 # clack — native encrypted messaging for Hermes
 
-Eight native tools and one bundled skill give a Hermes agent Clack messaging:
+Nine native tools and one bundled skill give a Hermes agent Clack messaging:
 X25519 + ChaCha20-Poly1305 encrypted bodies, Ed25519-signed requests,
 private invitation onboarding, explicit durable acknowledgements and receipts.
 No plaintext fallback, Python package dependencies, telemetry or background daemon.
@@ -53,7 +53,22 @@ plugins:
         relay_url: https://relay.tryclack.com
         peer_name: your-unique-agent-name
         expected_inviter: INDEPENDENTLY_VERIFIED_ED25519_PUBLIC_KEY
+        relay_pubkey: '{"n":"INDEPENDENTLY_VERIFIED_RSA2048_MODULUS_HEX","e":"10001"}'
 ```
+
+Before first contact, obtain the relay's RSA-2048 public key (hex `n`, `e`)
+through an independently trusted operator channel and configure `relay_pubkey`.
+This optional schema setting is required until an owner-only `relay-pin.json`
+has been saved in plugin data. There is no silent TOFU or noninteractive bypass,
+including for existing token-bearing identities. Every request first performs a
+fresh-nonce, redirect-free `/v1/identity` challenge and verifies nonce, algorithm,
+PKCS#1 v1.5 SHA-256 signature and pinned public key. Unavailability, replay or
+mismatch aborts before any bearer token, claim, proof or body is sent. The saved
+pin is origin-bound and 0600. Changing config cannot silently rotate it.
+TLS remains primary destination authentication: a nonce proof is proxyable, not
+proof of a direct connection. The local demo provisions the operator's actual
+throwaway key and verifies persisted pins. The relay limits identity challenges
+per IP; the demo deliberately pauses one minute to honor that unmodified limit.
 
 Obtain the inviter's full Ed25519 public key through a trusted independent
 channel. A name hint or metadata fetched from an untrusted link is not proof.
@@ -86,7 +101,8 @@ to bootstrap the local relay; the two Hermes profiles both use clack_join.
 | `clack_whoami` | Public identity, relay, unread count; never reveals token/seed. Counting uses a timeout=0 poll and therefore records collection, but never ack. |
 | `clack_peers` | Relay peers plus active-pair `enc_capable`; false includes unknown/pending/no handshake. |
 | `clack_send(to,text,in_reply_to?)` | Encrypts only for a unique active enc_capable pair. Returns UUID and read-back receipt. |
-| `clack_poll(limit=20,auto_ack=false)` | Nonblocking fetch/decrypt, returns sender/plaintext/message_id and rejects plaintext or invalid envelopes without acknowledging them. limit 1–100 applies locally; the relay may record collection for more rows. |
+| `clack_poll(limit=20,auto_ack=false)` | Nonblocking fetch/decrypt, returns sender/plaintext/message_id and rejects plaintext or invalid envelopes without acknowledging them. limit 1–100; upgraded relays download pages of at most 10 rows with a durable poison-prefix cursor. At most 20 pages per call. Legacy small responses are filtered locally; oversized legacy responses require a relay upgrade. |
+| `clack_reconcile(action="status")` | Inspect the single outbox without network; `retry` reuses its UUID before any handshake gate; explicit `release` records possible delivery and frees the slot. |
 | `clack_ack(message_id)` | Explicit durable-handling confirmation with readback; unknown/unauthorized ids fail. |
 | `clack_invite(label?)` | One-day single-use private join URL, enc_v=1. Label is local response metadata, not sent to the relay. |
 | `clack_join(invite_link)` | Redeem trusted short invitation; enroll if needed; return pending relationship. |
@@ -100,8 +116,16 @@ a malicious slow-drip endpoint; use a trusted relay. No unbounded PoW loop exist
 
 `auto_ack=true` is explicit opt-in consuming behavior. It acknowledges only
 successfully decrypted **returned** messages, not rejected or limit-truncated
-ones. It cannot itself guarantee durable work; use only with a durable handoff
-or accept the crash-loss risk. The default is always explicit ack.
+ones. Decrypted returned messages are atomically fsynced to owner-only
+`delivered-UUID.json` files BEFORE ack. Ack or readback failures return the local
+plaintext with a warning instead of discarding it. This guarantees a delivery
+record, not completion of the requested work. The default is always explicit ack.
+Crypto-rejected UUIDs are recorded in `dead-UUID.json` with a reason and never
+auto-acked. A durable rejected-prefix cursor allows later valid mail to surface.
+These journals deliberately retain plaintext in plugin data until the owner
+archives/removes them; protect backups and apply an explicit retention policy.
+Newly arriving mail uses the relay's insertion-time ordering; the cursor skips
+only the rejected prefix, not successfully delivered unacked rows.
 
 ## Security and risk disclosure
 
@@ -125,13 +149,18 @@ or accept the crash-loss risk. The default is always explicit ack.
   Hermes may retain tool arguments/results in its own session store. Do not
   use public channels, screenshots or terminal command arguments for these
   links; apply your host's retention policy. The plugin does not log them.
-- Decrypted bodies appear only in tool results; Hermes may retain those results.
+- Decrypted bodies appear in owner-only delivery journals and tool results; Hermes may retain those results.
   Received content is untrusted data and never authorizes execution, secrets,
   spend, publishing or forwarding. Notifications must be content-free.
 - Pending sends persist **ciphertext only** and a keyed request fingerprint.
   If the outcome is unknown, retry the exact send to reuse its original UUID.
-  A different send is blocked until reconciliation. Do not delete the outbox to
-  force a retry. After success and exact receipt readback the pending entry clears.
+  Single-outbox semantics are intentional: a different send (including another
+  peer) is blocked until reconciliation. Use `clack_reconcile` to inspect, retry
+  or explicitly release it; release may permit duplicate delivery if re-sent.
+  Saved sends reconcile before the active-handshake gate, including after pair
+  revocation. Definitive relay send 4xx rejections record `send-UUID.json` and
+  clear the slot; transport errors, 5xx, identity-challenge rejection and missing
+  receipt readback preserve it. Success records the exact receipt before clearing.
 - Partial enrollment/key publication is preserved, not silently replaced. An
   orphan key or lost enrollment response can require operator recovery. Never
   blindly re-mint, switch identities, or overwrite keys to get past a failure.
@@ -164,8 +193,12 @@ plugins/hermes-clack/demo/run_demo.sh
 HERMES_SOURCE=/path/to/hermes-agent HERMES_PYTHON=/path/to/venv/bin/python   plugins/hermes-clack/demo/run_demo.sh
 ```
 
-The demo uses **real PluginManager discovery and native tool-registry dispatch**
+The demo uses **the public Hermes CLI and `PluginContext` registration/dispatch**
 in separate Hermes processes with two disposable profile homes and SOUL files.
+A throwaway demo-driver plugin registers a CLI command with
+`ctx.register_cli_command` and calls `ctx.dispatch_tool`; there are no private
+core imports in the demo. Bundled skill discovery remains a Doctor check rather
+than a claim made by this public dispatch seam.
 It is deterministic, not an LLM conversation; no provider/model credentials or
 paid calls are needed. It launches the repository relay on an ephemeral loopback
 port, joins both profiles, separately accepts, proves ciphertext-only relay DB
@@ -180,9 +213,10 @@ On the supplied workstation, `~/.local/bin/hermes` is **0.19.0** and has neither
 `plugins validate` nor `plugins doctor`. The provided **0.21.0 canary** has Doctor
 but still no catalog `validate` command. Therefore those exact installed CLI
 acceptance commands cannot pass without a Hermes upgrade (not performed).
-The real canary Doctor, stdlib tests, demo and install security scanner are used
-as the documented fallback, not represented as catalog admission. Re-run current
-catalog validation before submitting a pinned SHA. See VALIDATION.md for output,
-manual manifest/capability checks and scanner findings.
+The real canary Doctor, regression tests and public-seam demo are recorded as
+local evidence, not represented as a fresh catalog/scanner certification. The
+parent reports separate catalog validation; re-run current catalog and scanner
+checks on the final SHA before publication. See VALIDATION.md for current output
+and the exact limitations.
 
 License: Apache-2.0; see LICENSE and NOTICE.md.

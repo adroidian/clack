@@ -10,6 +10,7 @@ provides_tools:
   - clack_peers
   - clack_send
   - clack_poll
+  - clack_reconcile
   - clack_ack
   - clack_invite
   - clack_join
@@ -22,6 +23,9 @@ config_schema:
     type: string
     default: https://relay.tryclack.com
     description: Trusted HTTPS relay origin; HTTP permitted only for loopback demos.
+  relay_pubkey:
+    type: string
+    description: Independently verified relay RSA-2048 public key as JSON with hex n and e; required on first contact.
   peer_name:
     type: string
     description: Desired unique lowercase peer name for first enrollment.
