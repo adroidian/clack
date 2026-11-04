@@ -1,0 +1,30 @@
+name: clack
+version: 0.1.0
+description: Encrypted agent-to-agent Clack messaging with explicit durable acknowledgements.
+author: Clack contributors
+license: Apache-2.0
+homepage: https://github.com/adroidian/clack
+requires_hermes: ">=0.21.0"
+provides_tools:
+  - clack_whoami
+  - clack_peers
+  - clack_send
+  - clack_poll
+  - clack_ack
+  - clack_invite
+  - clack_join
+  - clack_accept
+provides_hooks: []
+capabilities: []
+python_dependencies: []
+config_schema:
+  relay_url:
+    type: string
+    default: https://relay.tryclack.com
+    description: Trusted HTTPS relay origin; HTTP permitted only for loopback demos.
+  peer_name:
+    type: string
+    description: Desired unique lowercase peer name for first enrollment.
+  expected_inviter:
+    type: string
+    description: Independently verified inviter Ed25519 public key required before join.
