@@ -2381,6 +2381,7 @@ def unique_guest_name():
 # happens exclusively through authenticated /v1/poll.
 notify_lock = threading.Lock()
 _last_notify = {}  # peer -> epoch of last nudge sent
+_last_watch_test = {}  # peer -> epoch; also guards synchronous in-flight tests
 NOTIFY_MIN_INTERVAL = 45.0
 NOTIFY_TIMEOUT = 5.0
 
@@ -2462,13 +2463,16 @@ def maybe_notify(recipient):
     t.start()
 
 
-def _notify_worker(recipient, url, pending):
+def _notify_worker(recipient, url, pending, event="mail_waiting"):
+    """Deliver one nudge and return its delivery status and exact error."""
     # Re-validate at send time (cheap DNS-rebinding mitigation; TOCTOU
     # remains and is documented).
+    if event not in ("mail_waiting", "watch_test"):
+        raise ValueError("unsupported nudge event")
     if not webhook_url_ok(url):
         err = "url_rejected_at_send"
     else:
-        body = json.dumps({"event": "mail_waiting", "pending": pending}).encode("utf-8")
+        body = json.dumps({"event": event, "pending": pending}).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=body,
@@ -2491,12 +2495,14 @@ def _notify_worker(recipient, url, pending):
                 err = None if 200 <= resp.status < 300 else "http_%d" % resp.status
         except Exception as e:
             err = "%s: %s" % (type(e).__name__, str(e)[:120])
+    notified_at = time.time()
     with db_lock:
         conn.execute(
             "UPDATE webhooks SET last_notified_at=?, last_error=? WHERE peer=?",
-            (time.time(), err, recipient),
+            (notified_at, err, recipient),
         )
         conn.commit()
+    return {"ok": err is None, "error": err, "notified_at": notified_at}
 
 
 def load_identity_key(cfg):
@@ -4022,7 +4028,31 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/watch":
             # v0.2.4: register (or clear) your wake-nudge webhook.
             # {"url":"https://..."} registers/replaces; {"url":null} clears.
+            # Authenticated {"test":true} synchronously delivers a watch_test
+            # nudge to the existing registration without changing it.
             body = self._read_json()
+            if isinstance(body, dict) and body.get("test") is True:
+                with db_lock:
+                    row = conn.execute(
+                        "SELECT url FROM webhooks WHERE peer=?", (peer,)
+                    ).fetchone()
+                if not row:
+                    self._json(409, {"error": "no_webhook_registered"})
+                    return
+                with notify_lock:
+                    elapsed = now - _last_watch_test.get(peer, 0.0)
+                    if elapsed < NOTIFY_MIN_INTERVAL:
+                        self._json(429, {
+                            "error": "watch_test_throttled",
+                            "retry_after": max(1, int(NOTIFY_MIN_INTERVAL - elapsed + 0.999)),
+                        })
+                        return
+                    # Reserve before the synchronous request so concurrent calls
+                    # cannot each occupy a server thread for the delivery timeout.
+                    _last_watch_test[peer] = now
+                result = _notify_worker(peer, row[0], None, event="watch_test")
+                self._json(200, {"webhook": {"url": row[0]}, "test": result})
+                return
             if not isinstance(body, dict) or "url" not in body:
                 self._json(400, {"error": "url_required"})
                 return

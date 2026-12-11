@@ -1372,6 +1372,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             rejections.append({
                 "id": m.get("id") if isinstance(m, dict) else None,
                 "from": m.get("from") if isinstance(m, dict) else None,
+                "code": "no_signing_seed",
                 "reason": "identity config has no signing seed; refusing inbound",
                 "peer_state": "unknown",
             })
@@ -1379,6 +1380,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
     for m in messages:
         if not isinstance(m, dict):
             rejections.append({"id": None, "from": None,
+                               "code": "invalid_entry",
                                "reason": "non-dict message entry",
                                "peer_state": "unknown"})
             continue
@@ -1394,6 +1396,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             else:
                 rejections.append({
                     "id": m.get("id"), "from": sender_name,
+                    "code": "plaintext_refused",
                     "reason": ("plaintext refused: pair enc_capable"
                                if state == "capable"
                                else "plaintext refused: pair state unknown"),
@@ -1407,10 +1410,15 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             m["was_encrypted"] = True
             kept.append(m)
         except Exception as ex:
-            # REFUSED, not retained-with-a-flag. The envelope is not handed on.
+            # Public diagnostics are stable; exception details are stderr-only.
+            code = ("malformed_envelope"
+                    if isinstance(ex, (json.JSONDecodeError, UnicodeDecodeError))
+                    else "decrypt_failed")
             rejections.append({
                 "id": m.get("id"), "from": sender_name,
-                "reason": "decrypt failed: %s: %s" % (type(ex).__name__, ex),
+                "code": code,
+                "reason": code,
+                "detail": "decrypt failed: %s: %s" % (type(ex).__name__, ex),
                 "peer_state": "capable",
             })
     return kept, rejections
@@ -1425,6 +1433,21 @@ def _e2ee_decrypt_poll_messages(cfg, messages, base_url=None):
     kept, rejections = _e2ee_receive_admission(cfg, messages, base_url=base_url)
     messages[:] = kept
     return kept, rejections
+
+
+def _poll_rejection_message(rejection):
+    """Convert a refusal into a visible, acknowledgeable poll entry.
+
+    The original envelope and its ciphertext are deliberately omitted: this
+    entry is diagnostic metadata, never admitted message content.
+    """
+    return {
+        "id": rejection.get("id"),
+        "from": rejection.get("from"),
+        "decrypt_error": rejection.get("code") or "decrypt_failed",
+        "peer_state": rejection.get("peer_state"),
+        "rejected": True,
+    }
 
 
 def sign_headers(cfg, method, path, body_bytes):
@@ -4729,6 +4752,45 @@ def cmd_invite_revoke(args, cfg):
     return 0 if 200 <= code < 300 else 1
 
 
+def _cmd_watch_test(cfg, base_url=None):
+    """Verify each push hop and return a nonzero-compatible status on failure."""
+    checks = []
+    code, out = req(cfg, "GET", "/v1/watch", base=base_url)
+    relay_ok = 200 <= code < 300 and isinstance(out, dict)
+    checks.append({"step": "relay", "ok": relay_ok, "http_status": code})
+    if not relay_ok:
+        return code, {"ok": False, "failed_step": "relay", "checks": checks,
+                      "error": out}
+
+    webhook = out.get("webhook")
+    subscription_ok = isinstance(webhook, dict) and isinstance(webhook.get("url"), str)
+    checks.append({"step": "subscription", "ok": subscription_ok,
+                   "webhook": webhook})
+    if not subscription_ok:
+        return 409, {"ok": False, "failed_step": "subscription", "checks": checks,
+                     "error": "no_webhook_registered"}
+
+    code, out = req(cfg, "POST", "/v1/watch", {"test": True}, base=base_url)
+    if code == 400 and isinstance(out, dict) and out.get("error") == "url_required":
+        checks.append({"step": "nudge", "ok": False, "http_status": code})
+        return 501, {"ok": False, "failed_step": "relay_lacks_watch_test",
+                     "checks": checks, "error": "url_required"}
+    test = out.get("test") if isinstance(out, dict) else None
+    nudge_ok = (200 <= code < 300 and isinstance(test, dict)
+                and test.get("ok") is True)
+    checks.append({"step": "nudge", "ok": nudge_ok, "http_status": code,
+                   "test": test})
+    result = {"ok": nudge_ok, "checks": checks}
+    if not nudge_ok:
+        result["failed_step"] = "nudge"
+        result["error"] = ((test or {}).get("error") or
+                           (out.get("error") if isinstance(out, dict) else out) or
+                           "test_nudge_failed")
+        return 502, result
+    result["webhook"] = webhook
+    return 200, result
+
+
 def main():
     ap = argparse.ArgumentParser(description="Clack relay CLI")
     ap.add_argument("--config", default=DEFAULT_CONFIG,
@@ -4747,9 +4809,11 @@ def main():
     r.add_argument("--since", type=float, default=0.0)
     r.add_argument("--limit", type=int, default=100)
 
-    w = sub.add_parser("watch", help="wake-nudge webhook: show, set, or clear")
+    w = sub.add_parser("watch", help="wake-nudge webhook: show, set, clear, or test")
     w.add_argument("--url", default=None)
     w.add_argument("--clear", action="store_true")
+    w.add_argument("--test", action="store_true",
+                   help="verify relay/subscription and deliver a test nudge")
 
     s = sub.add_parser("send", help="send a text message")
     s.add_argument("--to", required=True)
@@ -4880,24 +4944,34 @@ def main():
         if 200 <= code < 300 and isinstance(out, dict):
             _kept, _rej = _e2ee_decrypt_poll_messages(
                 cfg, out.get("messages", []), base_url=args.base_url)
-            out["messages"] = _kept
-            # Rejections are reported, never silent: a sender-side regression
-            # must show up as an explicit refusal rather than as no traffic.
+            # Keep diagnostic entries in the normal poll stream so consumers
+            # cannot mistake a decryption failure for no mail. They contain
+            # only ack metadata and the failure reason, never the envelope.
+            out["messages"] = _kept + [_poll_rejection_message(_r) for _r in _rej]
+            # Retain the rejection array, but never expose exception details
+            # in JSON; those are diagnostic-only on stderr.
             if _rej:
-                out["rejected"] = _rej
+                out["rejected"] = [
+                    {k: v for k, v in _r.items() if k != "detail"} for _r in _rej
+                ]
                 print("refused %d inbound message(s) on fail-closed policy:"
                       % len(_rej), file=sys.stderr)
                 for _r in _rej:
                     print("  from=%s id=%s peer_state=%s reason=%s"
                           % (_r.get("from"), _r.get("id"),
-                             _r.get("peer_state"), _r.get("reason")),
+                             _r.get("peer_state"), _r.get("detail") or _r.get("reason")),
                           file=sys.stderr)
     elif args.cmd == "receipts":
         code, out = req(cfg, "GET",
                         "/v1/receipts?since=%s&limit=%d" % (args.since, args.limit),
                         base=args.base_url)
     elif args.cmd == "watch":
-        if args.clear:
+        if args.test:
+            if args.clear or args.url is not None:
+                code, out = 400, {"error": "test_cannot_combine_with_url_or_clear"}
+            else:
+                code, out = _cmd_watch_test(cfg, args.base_url)
+        elif args.clear:
             code, out = req(cfg, "POST", "/v1/watch", {"url": None}, base=args.base_url)
         elif args.url:
             code, out = req(cfg, "POST", "/v1/watch", {"url": args.url}, base=args.base_url)

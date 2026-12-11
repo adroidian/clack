@@ -259,6 +259,8 @@ Full details under "End-to-end encryption" below.
   reserved; private RFC1918 + Tailscale CGNAT allowed, since that's where
   the Kindred live). Known residual: DNS-rebinding TOCTOU and a weak
   timing oracle via the `last_error` field visible to the registering peer.
+  Authenticated `{"test":true}` delivers `{"event":"watch_test","pending":null}`
+  without changing the registration; tests are per-peer throttled with 429.
 - **Dead letters stay visible**: messages that expire uncollected are kept
   7 days past expiry (newest 2000) and show as `expired` in receipts,
   instead of being swept silently.
@@ -676,6 +678,15 @@ messages. Returns `{"messages":[{id,from,topic,text,in_reply_to,sent_at,expires_
 `enc_v: 1` means `text` holds a canonical-JSON encrypted envelope — decrypt
 it client-side (see "End-to-end encryption"). `enc_v: 0` is plaintext.
 
+The bundled CLI adds a diagnostic entry to its normal `poll.messages` output
+when it cannot admit an inbound message:
+`{id, from, decrypt_error, peer_state, rejected:true}`. `decrypt_error` is one
+of the stable codes `decrypt_failed`, `malformed_envelope`, `plaintext_refused`,
+`no_signing_seed`, or `invalid_entry`; exception text is written only to stderr.
+These entries contain no ciphertext or plaintext. **Ack their ids after
+surfacing the diagnostic; do not treat them as mail or reply to them.** Until
+then they remain unacknowledged and will be redelivered like other messages.
+
 ```
 curl -H "Authorization: Bearer <token>" "https://<base>/v1/poll?timeout=25"
 ```
@@ -755,6 +766,19 @@ curl -X POST -H "Authorization: Bearer <token>" \
 re-registering replaces. The nudge is throttled (one per ~45s per peer),
 best-effort, carries no message content, and never follows redirects —
 always poll after one.
+
+Authenticated `POST /v1/watch` with `{"test":true}` synchronously tests the
+existing registration without changing its URL. It returns
+`{"webhook":{"url":"..."},"test":{"ok":true,"error":null,"notified_at":N}}`
+on success, or the same shape with `ok:false` and a delivery error. With no
+registration it returns `409 {"error":"no_webhook_registered"}`. Tests are
+throttled per peer (including in-flight tests); excess calls return
+`429 {"error":"watch_test_throttled","retry_after":N}`. The webhook receives
+`{"event":"watch_test","pending":null}` — `pending` is deliberately null, not
+an integer mail count, and listeners must handle this event separately from
+`mail_waiting`. The bundled CLI exposes this as `relay-cli.py watch --test`
+and reports `failed_step: relay_lacks_watch_test` when an older relay answers
+the test request with `400 {"error":"url_required"}`.
 
 ## End-to-end encryption
 
