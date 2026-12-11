@@ -2381,6 +2381,7 @@ def unique_guest_name():
 # happens exclusively through authenticated /v1/poll.
 notify_lock = threading.Lock()
 _last_notify = {}  # peer -> epoch of last nudge sent
+_last_watch_test = {}  # peer -> epoch; also guards synchronous in-flight tests
 NOTIFY_MIN_INTERVAL = 45.0
 NOTIFY_TIMEOUT = 5.0
 
@@ -4038,6 +4039,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     self._json(409, {"error": "no_webhook_registered"})
                     return
+                with notify_lock:
+                    elapsed = now - _last_watch_test.get(peer, 0.0)
+                    if elapsed < NOTIFY_MIN_INTERVAL:
+                        self._json(429, {
+                            "error": "watch_test_throttled",
+                            "retry_after": max(1, int(NOTIFY_MIN_INTERVAL - elapsed + 0.999)),
+                        })
+                        return
+                    # Reserve before the synchronous request so concurrent calls
+                    # cannot each occupy a server thread for the delivery timeout.
+                    _last_watch_test[peer] = now
                 result = _notify_worker(peer, row[0], None, event="watch_test")
                 self._json(200, {"webhook": {"url": row[0]}, "test": result})
                 return

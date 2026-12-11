@@ -1372,6 +1372,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             rejections.append({
                 "id": m.get("id") if isinstance(m, dict) else None,
                 "from": m.get("from") if isinstance(m, dict) else None,
+                "code": "no_signing_seed",
                 "reason": "identity config has no signing seed; refusing inbound",
                 "peer_state": "unknown",
             })
@@ -1379,6 +1380,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
     for m in messages:
         if not isinstance(m, dict):
             rejections.append({"id": None, "from": None,
+                               "code": "invalid_entry",
                                "reason": "non-dict message entry",
                                "peer_state": "unknown"})
             continue
@@ -1394,6 +1396,7 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             else:
                 rejections.append({
                     "id": m.get("id"), "from": sender_name,
+                    "code": "plaintext_refused",
                     "reason": ("plaintext refused: pair enc_capable"
                                if state == "capable"
                                else "plaintext refused: pair state unknown"),
@@ -1407,10 +1410,15 @@ def _e2ee_receive_admission(cfg, messages, base_url=None):
             m["was_encrypted"] = True
             kept.append(m)
         except Exception as ex:
-            # REFUSED, not retained-with-a-flag. The envelope is not handed on.
+            # Public diagnostics are stable; exception details are stderr-only.
+            code = ("malformed_envelope"
+                    if isinstance(ex, (json.JSONDecodeError, UnicodeDecodeError))
+                    else "decrypt_failed")
             rejections.append({
                 "id": m.get("id"), "from": sender_name,
-                "reason": "decrypt failed: %s: %s" % (type(ex).__name__, ex),
+                "code": code,
+                "reason": code,
+                "detail": "decrypt failed: %s: %s" % (type(ex).__name__, ex),
                 "peer_state": "capable",
             })
     return kept, rejections
@@ -1436,7 +1444,7 @@ def _poll_rejection_message(rejection):
     return {
         "id": rejection.get("id"),
         "from": rejection.get("from"),
-        "decrypt_error": rejection.get("reason"),
+        "decrypt_error": rejection.get("code") or "decrypt_failed",
         "peer_state": rejection.get("peer_state"),
         "rejected": True,
     }
@@ -4763,6 +4771,10 @@ def _cmd_watch_test(cfg, base_url=None):
                      "error": "no_webhook_registered"}
 
     code, out = req(cfg, "POST", "/v1/watch", {"test": True}, base=base_url)
+    if code == 400 and isinstance(out, dict) and out.get("error") == "url_required":
+        checks.append({"step": "nudge", "ok": False, "http_status": code})
+        return 501, {"ok": False, "failed_step": "relay_lacks_watch_test",
+                     "checks": checks, "error": "url_required"}
     test = out.get("test") if isinstance(out, dict) else None
     nudge_ok = (200 <= code < 300 and isinstance(test, dict)
                 and test.get("ok") is True)
@@ -4936,15 +4948,18 @@ def main():
             # cannot mistake a decryption failure for no mail. They contain
             # only ack metadata and the failure reason, never the envelope.
             out["messages"] = _kept + [_poll_rejection_message(_r) for _r in _rej]
-            # Retain the original rejection array for existing consumers.
+            # Retain the rejection array, but never expose exception details
+            # in JSON; those are diagnostic-only on stderr.
             if _rej:
-                out["rejected"] = _rej
+                out["rejected"] = [
+                    {k: v for k, v in _r.items() if k != "detail"} for _r in _rej
+                ]
                 print("refused %d inbound message(s) on fail-closed policy:"
                       % len(_rej), file=sys.stderr)
                 for _r in _rej:
                     print("  from=%s id=%s peer_state=%s reason=%s"
                           % (_r.get("from"), _r.get("id"),
-                             _r.get("peer_state"), _r.get("reason")),
+                             _r.get("peer_state"), _r.get("detail") or _r.get("reason")),
                           file=sys.stderr)
     elif args.cmd == "receipts":
         code, out = req(cfg, "GET",
